@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestSender(t *testing.T) {
@@ -174,4 +176,52 @@ func TestSenderConcurrentState(t *testing.T) {
 	if s.State() != "closed" {
 		t.Fatal("sender is not closed")
 	}
+}
+
+func TestReceiverGivesEachChildItsOwnPacket(t *testing.T) {
+	recv := NewReceiver(nil, &Codec{Name: CodecH264, PayloadType: 98})
+
+	payload := []byte{0x65, 0x11, 0x22, 0x33}
+	var got [2]*Packet
+	var wg sync.WaitGroup
+	wg.Add(len(got))
+
+	senders := make([]*Sender, len(got))
+	for i := range got {
+		sender := NewSender(nil, recv.Codec)
+		senders[i] = sender
+		sender.Handler = func(packet *Packet) {
+			got[i] = packet
+			wg.Done()
+		}
+		sender.HandleRTP(recv)
+	}
+	defer func() {
+		for _, sender := range senders {
+			sender.Close()
+		}
+	}()
+
+	original := &Packet{
+		Payload: append([]byte(nil), payload...),
+	}
+	original.Version = 2
+	original.PayloadType = 98
+	original.SequenceNumber = 7
+	original.Timestamp = 90000
+	recv.WriteRTP(original)
+
+	wg.Wait()
+
+	require.NotSame(t, got[0], got[1])
+	require.Equal(t, payload, got[0].Payload)
+	require.Equal(t, payload, got[1].Payload)
+	require.Equal(t, uint16(7), got[0].SequenceNumber)
+	require.Equal(t, uint16(7), got[1].SequenceNumber)
+
+	got[0].Payload[0] = 0xFF
+	got[0].SequenceNumber = 1
+	require.Equal(t, payload, got[1].Payload)
+	require.Equal(t, uint16(7), got[1].SequenceNumber)
+	require.Equal(t, payload, original.Payload)
 }

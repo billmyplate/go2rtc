@@ -33,8 +33,10 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		childs := r.childs
 		r.mu.Unlock()
 
+		// Children run concurrently and may edit the packet. Each one needs
+		// its own header and payload bytes.
 		for _, child := range childs {
-			child.Input(packet)
+			child.Input(packet.Clone())
 		}
 	}
 	return r
