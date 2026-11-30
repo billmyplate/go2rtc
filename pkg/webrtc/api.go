@@ -205,6 +205,10 @@ func newServerAPI(network, address string, filters *Filters, extra []webrtc.RTPC
 				networkTypes = append(networkTypes, networkType)
 			}
 		}
+	} else if len(extra) > 0 {
+		// Ring's full H.264 fragments are bigger than this path will carry
+		// over UDP. ICE-TCP delivers the whole datagram.
+		networkTypes = []webrtc.NetworkType{webrtc.NetworkTypeTCP4, webrtc.NetworkTypeTCP6}
 	} else {
 		// default network types - all
 		networkTypes = []webrtc.NetworkType{

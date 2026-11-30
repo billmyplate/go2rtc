@@ -29,8 +29,10 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 	r.Input = func(packet *Packet) {
 		r.Bytes += len(packet.Payload)
 		r.Packets++
+		// Children run concurrently and may edit the packet. Each one needs
+		// its own header and payload bytes.
 		for _, child := range r.childs {
-			child.Input(packet)
+			child.Input(packet.Clone())
 		}
 	}
 	return r
