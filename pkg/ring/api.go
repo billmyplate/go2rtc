@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 
 var clientCache = map[string]*RingApi{}
 var cacheMutex sync.Mutex
+
+var ErrRefreshTokenRejected = errors.New("refresh token rejected by Ring")
 
 type RefreshTokenAuth struct {
 	RefreshToken string
@@ -672,6 +675,14 @@ func (c *RingApi) ensureAuth() error {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			var authError struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(body, &authError) == nil && authError.Error == "invalid_grant" {
+				return fmt.Errorf("%w: %s", ErrRefreshTokenRejected, string(body))
+			}
+		}
 		return fmt.Errorf("auth request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
