@@ -31,12 +31,12 @@ func Dial(rawURL string) (*Client, error) {
 	}
 
 	query := u.Query()
-	encodedToken := query.Get("refresh_token")
+	hardwareID := query.Get("hardware_id")
 	cameraID := query.Get("camera_id")
 	deviceID := query.Get("device_id")
 	_, isSnapshot := query["snapshot"]
 
-	if encodedToken == "" || deviceID == "" || cameraID == "" {
+	if hardwareID == "" || deviceID == "" || cameraID == "" {
 		return nil, errors.New("ring: wrong query")
 	}
 
@@ -49,15 +49,11 @@ func Dial(rawURL string) (*Client, error) {
 		return nil, fmt.Errorf("ring: invalid camera_id: %w", err)
 	}
 
-	refreshToken, err := url.QueryUnescape(encodedToken)
-	if err != nil {
-		return nil, fmt.Errorf("ring: invalid refresh token encoding: %w", err)
+	apiClient, ok := ClientByHardwareID(hardwareID)
+	if !ok {
+		return nil, errors.New("ring: account is not registered")
 	}
-
-	client.api, err = NewRestClient(RefreshTokenAuth{RefreshToken: refreshToken}, nil)
-	if err != nil {
-		return nil, err
-	}
+	client.api = apiClient
 
 	// Snapshot Flow
 	if isSnapshot {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"reflect"
 	"strings"
@@ -19,7 +20,11 @@ import (
 var clientCache = map[string]*RingApi{}
 var cacheMutex sync.Mutex
 
+var callbackHTTPClient = &http.Client{Timeout: 5 * time.Second}
+
 var ErrRefreshTokenRejected = errors.New("refresh token rejected by Ring")
+
+const RefreshTokenRejectedBody = "refresh_token_rejected"
 
 type RefreshTokenAuth struct {
 	RefreshToken string
@@ -76,6 +81,8 @@ type RingApi struct {
 	RefreshToken   string
 	auth           interface{} // EmailAuth or RefreshTokenAuth
 	onTokenRefresh func(string)
+	tokenFields    map[string]json.RawMessage
+	callbackURL    string
 	authMutex      sync.Mutex
 	session        *SessionResponse
 	sessionExpiry  time.Time
@@ -158,6 +165,7 @@ const (
 
 func NewRestClient(auth interface{}, onTokenRefresh func(string)) (*RingApi, error) {
 	var cacheKey string
+	var refreshFields map[string]json.RawMessage
 
 	// Create cache key based on auth data
 	switch a := auth.(type) {
@@ -165,7 +173,13 @@ func NewRestClient(auth interface{}, onTokenRefresh func(string)) (*RingApi, err
 		if a.RefreshToken == "" {
 			return nil, fmt.Errorf("refresh token is required")
 		}
-		cacheKey = "refresh:" + a.RefreshToken
+		refreshFields = decodeWrappedToken(a.RefreshToken)
+		hid := tokenFieldString(refreshFields, "hid")
+		if hid == "" {
+			hid = generateHardwareID()
+			setTokenField(refreshFields, "hid", hid)
+		}
+		cacheKey = "hid:" + hid
 	case EmailAuth:
 		if a.Email == "" || a.Password == "" {
 			return nil, fmt.Errorf("email and password are required")
@@ -179,11 +193,11 @@ func NewRestClient(auth interface{}, onTokenRefresh func(string)) (*RingApi, err
 	defer cacheMutex.Unlock()
 
 	if cachedClient, ok := clientCache[cacheKey]; ok {
-		// Check if token is not nil and not expired
-		if cachedClient.authToken != nil && time.Now().Before(cachedClient.tokenExpiry) {
-			cachedClient.onTokenRefresh = onTokenRefresh
-			return cachedClient, nil
+		cachedClient.onTokenRefresh = onTokenRefresh
+		if refreshFields != nil {
+			cachedClient.adoptToken(refreshFields)
 		}
+		return cachedClient, nil
 	}
 
 	client := &RingApi{
@@ -194,16 +208,14 @@ func NewRestClient(auth interface{}, onTokenRefresh func(string)) (*RingApi, err
 		cacheKey:       cacheKey,
 	}
 
-	switch a := auth.(type) {
-	case RefreshTokenAuth:
-		config, err := parseAuthConfig(a.RefreshToken)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse refresh token: %w", err)
+	if refreshFields != nil {
+		client.hardwareID = tokenFieldString(refreshFields, "hid")
+		client.tokenFields = refreshFields
+		client.authConfig = &AuthConfig{
+			RT:  tokenFieldString(refreshFields, "rt"),
+			HID: client.hardwareID,
 		}
-
-		client.authConfig = config
-		client.hardwareID = config.HID
-		client.RefreshToken = a.RefreshToken
+		client.RefreshToken = encodeTokenFields(refreshFields)
 	}
 
 	clientCache[cacheKey] = client
@@ -316,23 +328,10 @@ func (c *RingApi) GetAuth(twoFactorAuthCode string) (*AuthTokenResponse, error) 
 
 	// Refresh token and expiry
 	c.authToken = &authResp
-	c.authConfig = &AuthConfig{
-		RT:  authResp.RefreshToken,
-		HID: c.hardwareID,
-	}
 	// Set token expiry (1 minute before actual expiry)
 	expiresIn := time.Duration(authResp.ExpiresIn-60) * time.Second
 	c.tokenExpiry = time.Now().Add(expiresIn)
-
-	c.RefreshToken = encodeAuthConfig(c.authConfig)
-	if c.onTokenRefresh != nil {
-		c.onTokenRefresh(c.RefreshToken)
-	}
-
-	// Refresh the cached client
-	cacheMutex.Lock()
-	clientCache[c.cacheKey] = c
-	cacheMutex.Unlock()
+	c.commitRefreshToken(authResp.RefreshToken)
 
 	return c.authToken, nil
 }
@@ -693,50 +692,201 @@ func (c *RingApi) ensureAuth() error {
 
 	// Update auth config and refresh token
 	c.authToken = &authResp
-	c.authConfig = &AuthConfig{
-		RT:  authResp.RefreshToken,
-		HID: c.hardwareID,
-	}
-
 	// Set token expiry (1 minute before actual expiry)
 	expiresIn := time.Duration(authResp.ExpiresIn-60) * time.Second
 	c.tokenExpiry = time.Now().Add(expiresIn)
-
-	// Encode and notify about new refresh token
-	if c.onTokenRefresh != nil {
-		newRefreshToken := encodeAuthConfig(c.authConfig)
-		c.onTokenRefresh(newRefreshToken)
-	}
-
-	// Refreshn the token in the client
-	c.RefreshToken = encodeAuthConfig(c.authConfig)
-
-	// Refresh the cached client
-	cacheMutex.Lock()
-	clientCache[c.cacheKey] = c
-	cacheMutex.Unlock()
+	c.commitRefreshToken(authResp.RefreshToken)
 
 	return nil
 }
 
-func parseAuthConfig(refreshToken string) (*AuthConfig, error) {
-	decoded, err := base64.StdEncoding.DecodeString(refreshToken)
+func (c *RingApi) adoptToken(fields map[string]json.RawMessage) {
+	if c.tokenFields == nil {
+		c.tokenFields = map[string]json.RawMessage{}
+	}
+
+	if c.authToken != nil && time.Now().Before(c.tokenExpiry) {
+		for key, value := range fields {
+			if key == "rt" || key == "hid" {
+				continue
+			}
+			if _, exists := c.tokenFields[key]; !exists {
+				c.tokenFields[key] = value
+			}
+		}
+		c.RefreshToken = encodeTokenFields(c.tokenFields)
+		return
+	}
+
+	c.tokenFields = fields
+	if c.hardwareID != "" {
+		setTokenField(c.tokenFields, "hid", c.hardwareID)
+	}
+	c.authConfig = &AuthConfig{
+		RT:  tokenFieldString(c.tokenFields, "rt"),
+		HID: c.hardwareID,
+	}
+	c.RefreshToken = encodeTokenFields(c.tokenFields)
+}
+
+func (c *RingApi) commitRefreshToken(raw string) {
+	if c.tokenFields == nil {
+		c.tokenFields = map[string]json.RawMessage{}
+	}
+	setTokenField(c.tokenFields, "rt", raw)
+	if c.hardwareID != "" {
+		if _, ok := c.tokenFields["hid"]; !ok {
+			setTokenField(c.tokenFields, "hid", c.hardwareID)
+		}
+	}
+	c.authConfig = &AuthConfig{RT: raw, HID: c.hardwareID}
+	c.RefreshToken = encodeTokenFields(c.tokenFields)
+
+	cacheMutex.Lock()
+	if c.cacheKey != "" {
+		clientCache[c.cacheKey] = c
+	}
+	cacheMutex.Unlock()
+
+	if c.onTokenRefresh != nil {
+		c.onTokenRefresh(c.RefreshToken)
+	}
+}
+
+func (c *RingApi) HardwareID() string {
+	return c.hardwareID
+}
+
+func (c *RingApi) BindCallback(callbackURL string) {
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	c.callbackURL = callbackURL
+	c.onTokenRefresh = c.postRefreshCallback
+}
+
+func (c *RingApi) postRefreshCallback(token string) {
+	cacheMutex.Lock()
+	callbackURL := c.callbackURL
+	cacheMutex.Unlock()
+
+	if callbackURL == "" {
+		return
+	}
+
+	body, err := json.Marshal(map[string]string{
+		"refreshToken": token,
+	})
+	if err != nil {
+		log.Printf("ring: refresh token callback failed: %v", err)
+		return
+	}
+
+	req, err := http.NewRequest(http.MethodPost, callbackURL, bytes.NewReader(body))
+	if err != nil {
+		log.Printf("ring: refresh token callback failed: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := callbackHTTPClient.Do(req)
+	if err != nil {
+		log.Printf("ring: refresh token callback failed: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("ring: refresh token callback failed: status %d", resp.StatusCode)
+	}
+}
+
+func RegisterAccount(refreshToken, callbackURL string) (*RingApi, error) {
+	if callbackURL == "" {
+		return nil, fmt.Errorf("callback url is required")
+	}
+
+	client, err := NewRestClient(RefreshTokenAuth{RefreshToken: refreshToken}, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	var config AuthConfig
-	if err := json.Unmarshal(decoded, &config); err != nil {
-		// Handle legacy format where refresh token is the raw token
-		return &AuthConfig{RT: refreshToken}, nil
-	}
-
-	return &config, nil
+	client.BindCallback(callbackURL)
+	return client, nil
 }
 
-func encodeAuthConfig(config *AuthConfig) string {
-	jsonBytes, _ := json.Marshal(config)
-	return base64.StdEncoding.EncodeToString(jsonBytes)
+func ClientByHardwareID(hardwareID string) (*RingApi, bool) {
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+	client, ok := clientCache["hid:"+hardwareID]
+	return client, ok
+}
+
+func AuthErrorStatus(err error) (int, string, bool) {
+	if err == nil || !errors.Is(err, ErrRefreshTokenRejected) {
+		return 0, "", false
+	}
+	return http.StatusUnauthorized, RefreshTokenRejectedBody, true
+}
+
+func WriteAuthError(w http.ResponseWriter, err error) bool {
+	status, body, ok := AuthErrorStatus(err)
+	if !ok {
+		return false
+	}
+	http.Error(w, body, status)
+	return true
+}
+
+func decodeWrappedToken(refreshToken string) map[string]json.RawMessage {
+	decoded, err := base64.StdEncoding.DecodeString(refreshToken)
+	if err != nil {
+		return legacyTokenFields(refreshToken)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(decoded, &fields); err != nil || len(fields) == 0 {
+		return legacyTokenFields(refreshToken)
+	}
+	if _, ok := fields["rt"]; !ok {
+		// Handle legacy format where refresh token is the raw token
+		return legacyTokenFields(refreshToken)
+	}
+	return fields
+}
+
+func legacyTokenFields(refreshToken string) map[string]json.RawMessage {
+	fields := map[string]json.RawMessage{}
+	setTokenField(fields, "rt", refreshToken)
+	return fields
+}
+
+func tokenFieldString(fields map[string]json.RawMessage, key string) string {
+	raw, ok := fields[key]
+	if !ok {
+		return ""
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return ""
+	}
+	return value
+}
+
+func setTokenField(fields map[string]json.RawMessage, key, value string) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	fields[key] = encoded
+}
+
+func encodeTokenFields(fields map[string]json.RawMessage) string {
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(body)
 }
 
 func generateHardwareID() string {
