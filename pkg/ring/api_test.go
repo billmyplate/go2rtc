@@ -195,6 +195,29 @@ func TestWriteAuthErrorUsesRejectedTokenBody(t *testing.T) {
 	}
 }
 
+func TestRefreshCallbackSendsPreviousToken(t *testing.T) {
+	var body map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("callback body: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := &RingApi{
+		callbackURL: server.URL,
+	}
+	client.postRefreshCallback("previous-refresh-token", "next-refresh-token")
+
+	if body["previousRefreshToken"] != "previous-refresh-token" {
+		t.Fatalf("previous token = %q", body["previousRefreshToken"])
+	}
+	if body["refreshToken"] != "next-refresh-token" {
+		t.Fatalf("refresh token = %q", body["refreshToken"])
+	}
+}
+
 func TestRefreshCallbackFailureDoesNotLogToken(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusInternalServerError)
@@ -208,10 +231,12 @@ func TestRefreshCallbackFailureDoesNotLogToken(t *testing.T) {
 	client := &RingApi{
 		callbackURL: server.URL,
 	}
+	const previous = "previous-refresh-token"
 	const token = "secret-refresh-token"
-	client.postRefreshCallback(token)
+	client.postRefreshCallback(previous, token)
 
-	if strings.Contains(logs.String(), token) {
+	if strings.Contains(logs.String(), token) ||
+		strings.Contains(logs.String(), previous) {
 		t.Fatal("callback failure log included the refresh token")
 	}
 	if !strings.Contains(logs.String(), "status 500") {

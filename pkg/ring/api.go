@@ -80,7 +80,7 @@ type RingApi struct {
 	PromptFor2FA   string
 	RefreshToken   string
 	auth           interface{} // EmailAuth or RefreshTokenAuth
-	onTokenRefresh func(string)
+	onTokenRefresh func(previousRefreshToken, refreshToken string)
 	tokenFields    map[string]json.RawMessage
 	callbackURL    string
 	authMutex      sync.Mutex
@@ -163,7 +163,7 @@ const (
 	sessionValidTime   = 12 * time.Hour
 )
 
-func NewRestClient(auth interface{}, onTokenRefresh func(string)) (*RingApi, error) {
+func NewRestClient(auth interface{}, onTokenRefresh func(previousRefreshToken, refreshToken string)) (*RingApi, error) {
 	var cacheKey string
 	var refreshFields map[string]json.RawMessage
 
@@ -730,6 +730,7 @@ func (c *RingApi) adoptToken(fields map[string]json.RawMessage) {
 }
 
 func (c *RingApi) commitRefreshToken(raw string) {
+	previousRefreshToken := c.RefreshToken
 	if c.tokenFields == nil {
 		c.tokenFields = map[string]json.RawMessage{}
 	}
@@ -749,7 +750,7 @@ func (c *RingApi) commitRefreshToken(raw string) {
 	cacheMutex.Unlock()
 
 	if c.onTokenRefresh != nil {
-		c.onTokenRefresh(c.RefreshToken)
+		c.onTokenRefresh(previousRefreshToken, c.RefreshToken)
 	}
 }
 
@@ -765,7 +766,7 @@ func (c *RingApi) BindCallback(callbackURL string) {
 	c.onTokenRefresh = c.postRefreshCallback
 }
 
-func (c *RingApi) postRefreshCallback(token string) {
+func (c *RingApi) postRefreshCallback(previousRefreshToken, token string) {
 	cacheMutex.Lock()
 	callbackURL := c.callbackURL
 	cacheMutex.Unlock()
@@ -775,7 +776,8 @@ func (c *RingApi) postRefreshCallback(token string) {
 	}
 
 	body, err := json.Marshal(map[string]string{
-		"refreshToken": token,
+		"refreshToken":         token,
+		"previousRefreshToken": previousRefreshToken,
 	})
 	if err != nil {
 		log.Printf("ring: refresh token callback failed: %v", err)
